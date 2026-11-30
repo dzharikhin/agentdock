@@ -603,8 +603,29 @@ internal fun hasFullOutputToolKind(raw: JsonObject): Boolean =
 // Long tool output is truncated before it reaches the UI or history, wherever the adapter puts it.
 // Tool input, diffs and inline images stay intact: diffs are needed for undo, and images are shown.
 internal fun compactToolRawJson(parsed: JsonObject, fullOutput: Boolean): JsonObject {
-    if (fullOutput || (parsed["kind"] as? JsonPrimitive)?.contentOrNull in FULL_OUTPUT_TOOL_KINDS) return parsed
-    return JsonObject(parsed.mapValues { (key, value) -> if (key == "rawInput") value else limitToolOutputStrings(value) })
+    val used = dropUnusedToolCallData(parsed)
+    if (fullOutput || (parsed["kind"] as? JsonPrimitive)?.contentOrNull in FULL_OUTPUT_TOOL_KINDS) return used
+    return JsonObject(used.mapValues { (key, value) -> if (key == "rawInput") value else limitToolOutputStrings(value) })
+}
+
+// Nothing uses a tool call's _meta, where an adapter such as Claude Code repeats the tool's output
+// and even whole edited files. The UI shows a tool call's image objects only from its content, so
+// copies elsewhere, such as in rawOutput, would only multiply the image data.
+internal fun dropUnusedToolCallData(raw: JsonObject): JsonObject {
+    val intact = setOf("content", "rawInput")
+    return JsonObject(
+        raw.filter { (key, value) -> key != "_meta" && (key in intact || !isImageObject(value)) }
+            .mapValues { (key, value) -> if (key in intact) value else withoutImageObjects(value) }
+    )
+}
+
+private fun isImageObject(element: JsonElement): Boolean =
+    element is JsonObject && (element["type"] as? JsonPrimitive)?.contentOrNull == "image"
+
+private fun withoutImageObjects(element: JsonElement): JsonElement = when (element) {
+    is JsonObject -> JsonObject(element.filterValues { !isImageObject(it) }.mapValues { (_, value) -> withoutImageObjects(value) })
+    is JsonArray -> JsonArray(element.filterNot(::isImageObject).map(::withoutImageObjects))
+    else -> element
 }
 
 private val INLINE_IMAGE_PREFIXES = listOf("data:image/", "iVBORw", "/9j/")
