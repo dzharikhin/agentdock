@@ -137,7 +137,7 @@ fun downloadFile(url: String, dest: java.nio.file.Path, expectedSha256: String) 
 
 // ------------------------------------------------------------- tar (ustar/GNU)
 
-/** Extracts a gzip-compressed tar into targetDir (files, dirs, symlinks, hardlinks, long names). */
+/** Extracts a gzip-compressed tar into targetDir (files, dirs, symlinks, hardlinks, long names, pax path overrides). */
 fun extractTarGz(archive: java.nio.file.Path, targetDir: java.nio.file.Path): Int {
     var entries = 0
     java.nio.file.Files.newInputStream(archive).use { fis ->
@@ -145,17 +145,21 @@ fun extractTarGz(archive: java.nio.file.Path, targetDir: java.nio.file.Path): In
             val header = ByteArray(512)
             var pendingLongName: String? = null
             var pendingLongLink: String? = null
+            var pendingPaxPath: String? = null
+            var pendingPaxLink: String? = null
             while (true) {
                 if (!readBlock(input, header)) break
                 if (header.all { it.toInt() == 0 }) break // end-of-archive
-                var name = pendingLongName ?: tarString(header, 0, 100)
-                val linkName = pendingLongLink ?: tarString(header, 157, 100)
+                var name = pendingPaxPath ?: pendingLongName ?: tarString(header, 0, 100)
+                val linkName = pendingPaxLink ?: pendingLongLink ?: tarString(header, 157, 100)
                 pendingLongName = null
                 pendingLongLink = null
+                pendingPaxPath = null
+                pendingPaxLink = null
                 val prefix = tarString(header, 345, 155)
                 if (prefix.isNotEmpty()) name = "$prefix/$name"
                 val size = tarOctal(header, 124, 12)
-                val type = header[100].toInt().toChar()
+                val type = header[156].toInt().toChar()
                 val mode = tarOctal(header, 100, 8)
                 val path = targetDir.resolve(name).normalize()
                 require(path.startsWith(targetDir)) { "unsafe tar entry: $name" }
@@ -190,7 +194,12 @@ fun extractTarGz(archive: java.nio.file.Path, targetDir: java.nio.file.Path): In
                             entries++
                         }
                     }
-                    else -> skipExactly(input, size) // pax headers, etc.
+                    'x' -> { // pax extended header: records override the next entry
+                        val records = parsePaxRecords(readTarBytes(input, size))
+                        pendingPaxPath = records["path"]
+                        pendingPaxLink = records["linkpath"]
+                    }
+                    else -> skipExactly(input, size + (512 - size % 512) % 512) // volume headers, etc.
                 }
             }
         }
@@ -249,6 +258,40 @@ private fun readTarString(input: java.io.InputStream, len: Int): String {
     return String(b, 0, end, Charsets.UTF_8)
 }
 
+/** Reads exactly len bytes plus the block padding and returns them (pax header data). */
+private fun readTarBytes(input: java.io.InputStream, len: Int): ByteArray {
+    val b = ByteArray(len)
+    var got = 0
+    while (got < len) {
+        val n = input.read(b, got, len - got)
+        if (n < 0) throw java.io.EOFException("truncated pax header")
+        got += n
+    }
+    skipExactly(input, (512 - len % 512) % 512)
+    return b
+}
+
+/** Parses pax extended-header records ("<len> <key>=<value>\n"...) into a map. */
+private fun parsePaxRecords(data: ByteArray): Map<String, String> {
+    val records = mutableMapOf<String, String>()
+    var pos = 0
+    while (pos < data.size) {
+        var sp = pos
+        while (sp < data.size && data[sp].toInt() != ' '.code) sp++
+        val len = runCatching { String(data, pos, sp - pos, Charsets.ISO_8859_1).trim().toInt() }.getOrNull() ?: break
+        if (len <= 0 || pos + len > data.size) break
+        var eq = sp + 1
+        while (eq < pos + len && data[eq].toInt() != '='.code) eq++
+        if (eq < pos + len - 1) {
+            val key = String(data, sp + 1, eq - sp - 1, Charsets.UTF_8)
+            // The record length includes the trailing newline; the value excludes it.
+            records[key] = String(data, eq + 1, pos + len - eq - 2, Charsets.UTF_8)
+        }
+        pos += len
+    }
+    return records
+}
+
 private fun copyExactly(input: java.io.InputStream, out: java.io.OutputStream, exact: Int) {
     val buf = ByteArray(1 shl 16)
     var copied = 0
@@ -280,15 +323,23 @@ fun readBuildNumber(ideDir: java.nio.file.Path): String {
         ?: throw IllegalStateException("buildNumber not found in ${ideDir.resolve("product-info.json")}")
 }
 
-fun pomXml(group: String, artifact: String, version: String) =
-    """<?xml version="1.0" encoding="UTF-8"?>
+fun pomXml(group: String, artifact: String, version: String, dependencies: List<Triple<String, String, String>> = emptyList()): String {
+    val depsXml = if (dependencies.isEmpty()) {
+        ""
+    } else {
+        dependencies.joinToString(prefix = "\n    <dependencies>", postfix = "\n    </dependencies>") { dep ->
+            "\n        <dependency>\n            <groupId>${dep.first}</groupId>\n            <artifactId>${dep.second}</artifactId>\n            <version>${dep.third}</version>\n        </dependency>"
+        }
+    }
+    return """<?xml version="1.0" encoding="UTF-8"?>
 <project xmlns="http://maven.apache.org/POM/4.0.0">
     <modelVersion>4.0.0</modelVersion>
     <groupId>$group</groupId>
     <artifactId>$artifact</artifactId>
-    <version>$version</version>
+    <version>$version</version>$depsXml
 </project>
 """
+}
 
 fun metadataXml(group: String, artifact: String, version: String) =
     """<?xml version="1.0" encoding="UTF-8"?>
@@ -315,6 +366,13 @@ fun synthesizeM2(ideDir: java.nio.file.Path, m2Dir: java.nio.file.Path, version:
         Triple("org.jetbrains.intellij.deps", "asm-all", "9.6.1") to "lib/intellij.libraries.asm.jar",
         Triple("com.jgoodies", "forms", "1.1-preview") to "lib/intellij.libraries.jgoodies.forms.jar",
     )
+    // instrumentCode resolves java-compiler-ant-tasks as the single first-level dependency
+    // and classloads the whole instrumentation toolchain through its transitive dependencies,
+    // so its POM must pull in all the other synthesized jars.
+    val pomDependencies = mapOf(
+        "java-compiler-ant-tasks" to deps.map { it.first.second }.filter { it != "java-compiler-ant-tasks" },
+    )
+    val coordsByArtifact = deps.associate { it.first.second to it.first }
     for ((coord, src) in deps) {
         val (group, artifact, ver) = coord
         val srcPath = ideDir.resolve(src)
@@ -325,7 +383,10 @@ fun synthesizeM2(ideDir: java.nio.file.Path, m2Dir: java.nio.file.Path, version:
         val jar = dir.resolve("$artifact-$ver.jar")
         java.nio.file.Files.copy(srcPath, jar, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
         val pom = dir.resolve("$artifact-$ver.pom")
-        java.nio.file.Files.writeString(pom, pomXml(group, artifact, ver))
+        val pomDeps = (pomDependencies[artifact] ?: emptyList()).mapNotNull { depArtifact ->
+            coordsByArtifact[depArtifact]?.let { Triple(it.first, it.second, it.third) }
+        }
+        java.nio.file.Files.writeString(pom, pomXml(group, artifact, ver, pomDeps))
         java.nio.file.Files.writeString(jar.resolveSibling(jar.fileName.toString() + ".sha1"), digestHex("SHA-1", jar))
         java.nio.file.Files.writeString(pom.resolveSibling(pom.fileName.toString() + ".sha1"), digestHex("SHA-1", pom))
         val metadata = artifactDir.resolve("maven-metadata.xml")
