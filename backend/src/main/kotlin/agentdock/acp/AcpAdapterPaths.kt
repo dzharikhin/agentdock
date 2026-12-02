@@ -12,6 +12,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 object AcpAdapterPaths {
     private const val ADAPTER_NAME_OVERRIDE_PROPERTY = "agentdock.acp.adapter.name"
+    private const val PROBE_DIR_PROPERTY = "agent-dock.probe-dir.path"
     private val unusableRuntimeCleanupStarted = AtomicBoolean(false)
 
     fun getAdapterInfo(adapterName: String? = null): AcpAdapterConfig.AdapterInfo {
@@ -35,8 +36,18 @@ object AcpAdapterPaths {
         return dir
     }
 
+    /**
+     * Where config-probe sessions are created. The ACP agent must be able to see this path, which is
+     * not guaranteed for agents running in containers or remotely; [PROBE_DIR_PROPERTY] points the
+     * probe at a directory that exists on the agent's filesystem instead.
+     */
     fun getProbeSessionDir(): File {
-        val dir = File(getBaseRuntimeDir(), "probe-sessions")
+        val configured = System.getProperty(PROBE_DIR_PROPERTY)?.trim().orEmpty()
+        val dir = if (configured.isEmpty()) {
+            File(getBaseRuntimeDir(), "probe-sessions")
+        } else {
+            File(configured).absoluteFile
+        }
         dir.mkdirs()
         return dir
     }
